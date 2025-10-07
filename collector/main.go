@@ -1,15 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
-	"fmt"
 	"log"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+const elasticURL = "http://localhost:9200/logs/_doc"
 
 type LogDetails struct {
 	RequestID  string                 `json:"request_id"`
@@ -39,34 +40,29 @@ func ingestLog(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid log format"})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"message": "log ingested", "record": record})
-}
 
-// Parse log line (tab separated + JSON blob)
-func parseLogLine(line, service, host string) (*LogRecord, error) {
-	parts := strings.SplitN(line, "\t", 4)
-	if len(parts) < 4 {
-		return nil, fmt.Errorf("invalid log format: %s", line)
-	}
-
-	timestamp, err := time.Parse(time.RFC3339, parts[0])
+	data, err := json.Marshal(record)
 	if err != nil {
-		return nil, fmt.Errorf("invalid timestamp: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to encode log"})
+		return
 	}
 
-	var details LogDetails
-	if err := json.Unmarshal([]byte(parts[3]), &details); err != nil {
-		return nil, fmt.Errorf("invalid JSON details: %v", err)
+	// Send log to Elasticsearch
+	resp, err := http.Post(elasticURL, "application/json", bytes.NewBuffer(data))
+	if err != nil {
+		log.Printf("Error sending to Elasticsearch: %v", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to send log to Elasticsearch"})
+		return
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 300 {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Elasticsearch rejected log", "status": resp.Status})
+		return
 	}
 
-	return &LogRecord{
-		Timestamp: timestamp,
-		Level:     parts[1],
-		Path:      parts[2],
-		Details:   details,
-		Service:   service,
-		Host:      host,
-	}, nil
+	// Respond back
+	c.JSON(http.StatusOK, gin.H{"status": "log indexed", "log": record})
 }
 
 func main() {
